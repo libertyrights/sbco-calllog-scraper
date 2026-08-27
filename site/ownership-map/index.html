@@ -1,0 +1,194 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width, initial-scale=1"/>
+<title>Mojave Desert — parcel owners (Victorville → Baker)</title>
+<link rel="stylesheet" href="../leaflet.css"/>
+<style>
+  html,body{margin:0;padding:0;height:100%;font-family:'Segoe UI',Arial,sans-serif}
+  #map{height:100%;width:100%}
+  .ctrl{position:absolute;top:10px;left:50%;transform:translateX(-50%);z-index:1000;background:rgba(255,255,255,.95);padding:6px 14px;border-radius:8px;box-shadow:0 1px 5px rgba(0,0,0,.35);font-size:12px;display:flex;gap:8px;align-items:center;max-width:97vw;flex-wrap:wrap;justify-content:center}
+  .ctrl b{font-size:13px;white-space:nowrap}
+  .ctrl button{border:1px solid #aab;background:#fff;border-radius:6px;padding:3px 10px;font-size:12px;cursor:pointer}
+  .ctrl button.on{background:#1c6aa9;color:#fff;border-color:#1c6aa9}
+  .ctrl input[type=text]{border:1px solid #aab;border-radius:6px;padding:3px 8px;font-size:12px;width:200px}
+  .legend{position:absolute;bottom:24px;right:10px;z-index:1000;background:rgba(255,255,255,.92);padding:8px 12px;border-radius:8px;box-shadow:0 1px 5px rgba(0,0,0,.35);font-size:11.5px;line-height:1.6;max-height:60vh;overflow:auto;pointer-events:auto}
+  .legend b{font-size:12.5px}
+  .status{position:absolute;bottom:8px;left:50%;transform:translateX(-50%);z-index:1000;background:rgba(255,255,255,.9);padding:3px 10px;border-radius:6px;font-size:11px;box-shadow:0 1px 4px rgba(0,0,0,.3);pointer-events:none}
+  .leaflet-popup-content{font-size:12.5px;line-height:1.5}
+</style>
+</head>
+<body>
+<div id="map"></div>
+<div class="ctrl">
+  <b>Mojave Desert — parcel owners</b>
+  <input type="text" id="q" placeholder="Search owner, APN, or street…"/>
+  <button id="labelsBtn" class="on">Labels</button>
+  <button id="fitBtn">Fit region</button>
+</div>
+<div class="legend">
+  <b>Parcel shading</b><br/>
+  <span style="color:#2e5d34">■</span> assessor parcel boundary<br/>
+  <span style="color:#14331a">label</span> = owner name (non-protected)<br/>
+  <span style="color:#8a1c1c">(no label)</span> = protected owner / no NPP name<br/>
+  Zoom in to see labels; click any parcel for full details.
+</div>
+<div class="status" id="status">Loading parcels…</div>
+<script src="../leaflet.js"></script>
+<script>
+var map = L.map('map', { scrollWheelZoom: true, zoomControl: true, preferCanvas: true })
+  .setView([34.9, -116.8], 11);
+
+var img = L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}', {
+  maxZoom: 19, attribution: 'Esri, Maxar, Earthstar Geographics'
+});
+var osm = L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
+  maxZoom: 19, attribution: '&copy; OpenStreetMap contributors'
+});
+img.addTo(map);
+L.control.layers({ 'Aerial imagery': img, 'Street map': osm }, {}, { position: 'topleft' }).addTo(map);
+L.control.scale({ imperial: true, metric: false }).addTo(map);
+
+var parcels = null;
+
+function esc(v){return String(v==null?'':v).replace(/[&<>"']/g,function(m){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m]})}
+
+var parcelLayer = L.geoJSON(null, {
+  style: { color: '#2e5d34', weight: 1, opacity: 0.55, fillColor: '#e8f0e4', fillOpacity: 0.25 },
+  onEachFeature: function (f, layer) {
+    var o = f.properties;
+    var h = '<b>APN ' + esc(o.apn) + '</b><br/>' +
+      'Owner: <b>' + esc(o.owner || '(protected / not in NPP)') + '</b>' +
+      (o.co ? '<br/>Co-owner: ' + esc(o.co) : '') +
+      '<br/>Situs: ' + esc([o.situs, o.city].filter(Boolean).join(', ') || '—');
+    layer.bindPopup(h);
+  }
+});
+
+// ── Canvas label overlay (collision-culled owner names) ───────────────────
+var LabelOverlay = L.Layer.extend({
+  onAdd: function () {
+    this._el = L.DomUtil.create('canvas', 'leaflet-zoom-hide');
+    this._el.style.position = 'absolute';
+    this._ctx = this._el.getContext('2d');
+    this._map.getPanes().overlayPane.appendChild(this._el);
+    this._map.on('moveend zoomend resize', this._reset, this);
+    this._reset();
+  },
+  onRemove: function () {
+    L.DomUtil.remove(this._el);
+    this._map.off('moveend zoomend resize', this._reset, this);
+  },
+  _reset: function () {
+    var topLeft = this._map.containerPointToLayerPoint([0, 0]);
+    L.DomUtil.setPosition(this._el, topLeft);
+    var size = this._map.getSize();
+    this._el.width = size.x;
+    this._el.height = size.y;
+    this._draw();
+  },
+  _draw: function () {
+    var ctx = this._ctx, map = this._map;
+    ctx.clearRect(0, 0, this._el.width, this._el.height);
+    if (!parcels) return;
+    var z = map.getZoom();
+    var minZoom = parseInt(document.getElementById('labelsBtn').dataset.minZoom || '13', 10);
+    if (z < minZoom || !document.getElementById('labelsBtn').classList.contains('on')) return;
+    var bounds = map.getBounds();
+    var cell = 64;                    // collision grid cell (px)
+    var grid = {};
+    var placed = 0, max = 900;
+    ctx.font = '600 10px "Segoe UI", Arial, sans-serif';
+    ctx.textBaseline = 'middle';
+    var view = map.getPixelBounds();
+    var c = 0;
+    for (var i = 0; i < parcels.length; i++) {
+      var p = parcels[i];
+      if (p.lat < bounds.getSouth() || p.lat > bounds.getNorth() ||
+          p.lon < bounds.getWest() || p.lon > bounds.getEast()) continue;
+      var pt = map.project([p.lat, p.lon], z);
+      if (!view.contains(pt)) continue;
+      c++;
+      var gx = Math.floor(pt.x / cell), gy = Math.floor(pt.y / cell);
+      var key = gx + ',' + gy;
+      if (grid[key]) continue;        // already a label in this cell
+      var w = ctx.measureText(p.label).width + 8;
+      // check neighboring cells for overlap
+      var clash = false;
+      for (var dx = -1; dx <= 1 && !clash; dx++) {
+        for (var dy = -1; dy <= 1 && !clash; dy++) {
+          var nk = (gx + dx) + ',' + (gy + dy);
+          if (grid[nk] && Math.abs(grid[nk].x - pt.x) < (grid[nk].w + w) / 2 &&
+                           Math.abs(grid[nk].y - pt.y) < 12) clash = true;
+        }
+      }
+      if (clash) continue;
+      grid[key] = { x: pt.x, y: pt.y, w: w };
+      ctx.fillStyle = 'rgba(255,255,255,0.75)';
+      ctx.fillRect(pt.x - w / 2 + 4, pt.y - 8, w - 8, 16);
+      ctx.fillStyle = '#14331a';
+      ctx.fillText(p.label, pt.x - w / 2 + 8, pt.y);
+      if (++placed >= max) break;
+    }
+    document.getElementById('status').textContent =
+      'Owner-name map · ' + parcels.length.toLocaleString() + ' parcels · ' +
+      (z >= minZoom ? placed + ' labels drawn' : 'zoom in to ' + minZoom + '+ for labels');
+  }
+});
+var labels = new LabelOverlay();
+labels.addTo(map);
+
+function load() {
+  var s = document.getElementById('status');
+  fetch('parcels.json')
+    .then(function (r) { if (!r.ok) throw new Error(r.status); return r.json(); })
+    .then(function (data) {
+      parcels = data.map(function (p) {
+        var owner = (p.owner || '').trim();
+        var co = (p.co || '').trim();
+        var label = owner;
+        if (co && owner && co.toLowerCase().indexOf(owner.toLowerCase()) === -1) label = owner + ' & ' + co;
+        return {
+          apn: p.apn, owner: owner, co: co, situs: p.situs, city: p.city,
+          label: label.length > 30 ? label.slice(0, 29) + '…' : label,
+          g: p.geometry
+        };
+      });
+      parcels.forEach(function (p) {
+        parcelLayer.addData({ type: 'Feature', properties: p, geometry: p.g });
+      });
+      parcelLayer.addTo(map);
+      s.textContent = parcels.length.toLocaleString() + ' parcels loaded — zoom in for owner names';
+    })
+    .catch(function (e) {
+      s.textContent = 'Failed to load parcels.json: ' + e;
+      s.style.color = '#8a1c1c';
+    });
+}
+
+document.getElementById('labelsBtn').addEventListener('click', function (e) {
+  var b = e.currentTarget; b.classList.toggle('on'); labels._reset();
+});
+document.getElementById('fitBtn').addEventListener('click', function () {
+  if (parcels) map.fitBounds([[-117.45, 34.55], [-116.02, 35.35]]);
+});
+document.getElementById('q').addEventListener('input', function () {
+  var q = this.value.trim().toLowerCase();
+  if (!parcels) return;
+  if (!q) { map.eachLayer(function (l) { if (l instanceof L.Polygon && l.getPopup) l.closePopup(); }); return; }
+  for (var i = 0; i < parcels.length; i++) {
+    var p = parcels[i];
+    if ((p.owner + ' ' + p.co + ' ' + p.apn + ' ' + p.situs).toLowerCase().indexOf(q) !== -1) {
+      map.fitBounds(L.geoJSON(p.g).getBounds(), { maxZoom: 17 });
+      map.openPopup(L.popup().setLatLng(map.getCenter())
+        .setContent('<b>' + esc(p.owner) + '</b> · APN ' + esc(p.apn) +
+          '<br/>' + esc([p.situs, p.city].filter(Boolean).join(', ') || '—')));
+      break;
+    }
+  }
+});
+load();
+</script>
+</body>
+</html>
