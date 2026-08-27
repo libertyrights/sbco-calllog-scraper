@@ -141,8 +141,15 @@ labels.addTo(map);
 
 function load() {
   var s = document.getElementById('status');
-  fetch('parcels.json')
-    .then(function (r) { if (!r.ok) throw new Error(r.status); return r.json(); })
+  fetch('parcels.json.gz')
+    .then(function (r) { if (!r.ok) throw new Error(r.status); return r.arrayBuffer(); })
+    .then(function (buf) {
+      var ds = new DecompressionStream('gzip');
+      var w = ds.writable.getWriter();
+      w.write(new Uint8Array(buf));
+      w.close();
+      return new Response(ds.readable).json();
+    })
     .then(function (data) {
       parcels = data.map(function (p) {
         var owner = (p.owner || '').trim();
