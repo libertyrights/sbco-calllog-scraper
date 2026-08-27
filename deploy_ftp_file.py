@@ -82,6 +82,15 @@ def atomic_upload(local_path: Path, remote_name: str) -> None:
     backup_name = f"{remote_name}.bak"
 
     try:
+        # Ensure parent directory exists on remote
+        parts = remote_name.split('/')
+        if len(parts) > 1:
+            for i in range(1, len(parts)):
+                try:
+                    ftp.mkd('/'.join(parts[:i]))
+                except Exception:
+                    pass  # directory already exists
+
         backup_larger_remote_file(ftp, remote_name, local_path.stat().st_size)
         with local_path.open("rb") as fh:
             ftp.storbinary(f"STOR {temp_name}", fh)
