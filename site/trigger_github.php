@@ -161,7 +161,7 @@ function calllog_trigger_handle_http_order(array $config): void
             'ordered' => true,
             'queued' => true,
             'already_queued' => true,
-            'message' => 'A new scrape is already ordered. It will start shortly.',
+            'message' => 'A new scrape is already ordered. It will start at the next scheduled check.',
         ]);
     }
 
@@ -192,7 +192,7 @@ function calllog_trigger_handle_http_order(array $config): void
         'ordered' => true,
         'queued' => true,
         'order' => $order,
-        'message' => 'New scrape ordered. It will start within about a minute.',
+        'message' => 'New scrape ordered. It will start at the next scheduled check.',
     ]);
 }
 
