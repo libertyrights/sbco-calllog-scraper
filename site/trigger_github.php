@@ -7,7 +7,6 @@ const CALLLOG_TRIGGER_RUNTIME_DIR = __DIR__ . '/runtime/github-trigger';
 const CALLLOG_TRIGGER_STATE_PATH = CALLLOG_TRIGGER_RUNTIME_DIR . '/state.json';
 const CALLLOG_TRIGGER_LOCK_PATH = CALLLOG_TRIGGER_RUNTIME_DIR . '/trigger.lock';
 const CALLLOG_TRIGGER_LOG_PATH = CALLLOG_TRIGGER_RUNTIME_DIR . '/trigger.log';
-const CALLLOG_TRIGGER_ORDER_PATH = CALLLOG_TRIGGER_RUNTIME_DIR . '/order.json';
 const CALLLOG_UPLOAD_META_PATH = __DIR__ . '/calllog_upload_meta.json';
 
 function calllog_trigger_is_cli(): bool
@@ -62,7 +61,6 @@ function calllog_trigger_load_config(): array
         'trigger_token' => getenv('SBCO_TRIGGER_TOKEN') ?: '',
         'dispatch_if_upload_older_than_seconds' => 18 * 60,
         'min_seconds_between_dispatches' => 15 * 60,
-        'min_seconds_between_orders' => 5 * 60,
     ];
 
     return array_merge($defaults, $config);
@@ -122,26 +120,11 @@ function calllog_trigger_write_state(array $state): void
     );
 }
 
-function calllog_trigger_write_order(array $order): void
-{
-    calllog_trigger_ensure_dir(CALLLOG_TRIGGER_RUNTIME_DIR);
-    $tmpPath = CALLLOG_TRIGGER_ORDER_PATH . '.tmp';
-    file_put_contents($tmpPath, json_encode($order, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES));
-    if (!@rename($tmpPath, CALLLOG_TRIGGER_ORDER_PATH)) {
-        @unlink($tmpPath);
-        file_put_contents(CALLLOG_TRIGGER_ORDER_PATH, json_encode($order, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES));
-    }
-}
+const CALLLOG_TRIGGER_ORDER_PROXY_CONFIG = CALLLOG_TRIGGER_RUNTIME_DIR . '/order-proxy.json';
+const CALLLOG_TRIGGER_ORDER_DEFAULT_URL = 'https://markdailey.net/calllog/order';
 
-function calllog_trigger_clear_order(): void
-{
-    if (is_file(CALLLOG_TRIGGER_ORDER_PATH)) {
-        @unlink(CALLLOG_TRIGGER_ORDER_PATH);
-    }
-}
-
-// Public page button handler. The web process may not have the GitHub token, so
-// it queues an order file. The CLI cron run picks it up and forces a dispatch.
+// Public page button handler. The web process cannot run the scraper, so it
+// forwards the order to the md-net order service, which starts the scrape.
 function calllog_trigger_handle_http_order(array $config): void
 {
     if (calllog_trigger_is_cli()) {
@@ -152,48 +135,52 @@ function calllog_trigger_handle_http_order(array $config): void
         calllog_trigger_response(405, ['ok' => false, 'error' => 'POST required']);
     }
 
-    calllog_trigger_ensure_dir(CALLLOG_TRIGGER_RUNTIME_DIR);
-    $now = time();
-
-    if (is_file(CALLLOG_TRIGGER_ORDER_PATH)) {
-        calllog_trigger_response(200, [
-            'ok' => true,
-            'ordered' => true,
-            'queued' => true,
-            'already_queued' => true,
-            'message' => 'A new scrape is already ordered. It will start at the next scheduled check.',
-        ]);
+    $proxy = calllog_trigger_read_json_file(CALLLOG_TRIGGER_ORDER_PROXY_CONFIG);
+    $url = trim((string) ($proxy['url'] ?? CALLLOG_TRIGGER_ORDER_DEFAULT_URL));
+    if ($url === '') {
+        $url = CALLLOG_TRIGGER_ORDER_DEFAULT_URL;
+    }
+    $token = trim((string) ($proxy['token'] ?? ''));
+    if ($token === '') {
+        throw new RuntimeException('Order service token is not configured');
+    }
+    if (!function_exists('curl_init')) {
+        throw new RuntimeException('PHP cURL extension is unavailable');
     }
 
-    $state = calllog_trigger_read_json_file(CALLLOG_TRIGGER_STATE_PATH);
-    $lastDispatchAt = calllog_trigger_timestamp((string) ($state['last_dispatch_at'] ?? ''));
-    $minOrderGap = max(0, (int) ($config['min_seconds_between_orders'] ?? 300));
-    if ($lastDispatchAt > 0 && ($now - $lastDispatchAt) < $minOrderGap) {
-        $wait = $minOrderGap - ($now - $lastDispatchAt);
-        calllog_trigger_response(429, [
-            'ok' => false,
-            'ordered' => false,
-            'reason' => 'order_too_recent',
-            'retry_after_seconds' => $wait,
-            'message' => 'A scrape ran recently. Try again in ' . (int) ceil($wait / 60) . ' minute(s).',
-        ]);
+    $curl = curl_init($url);
+    if ($curl === false) {
+        throw new RuntimeException('Failed to initialize cURL');
     }
-
-    $order = [
-        'id' => bin2hex(random_bytes(6)),
-        'requested_at' => gmdate('c'),
-        'source' => 'sbsd.html-order-button',
-    ];
-    calllog_trigger_write_order($order);
-    calllog_trigger_log('Order queued from page button id=' . $order['id']);
-
-    calllog_trigger_response(200, [
-        'ok' => true,
-        'ordered' => true,
-        'queued' => true,
-        'order' => $order,
-        'message' => 'New scrape ordered. It will start at the next scheduled check.',
+    curl_setopt_array($curl, [
+        CURLOPT_POST => true,
+        CURLOPT_POSTFIELDS => '{}',
+        CURLOPT_RETURNTRANSFER => true,
+        CURLOPT_TIMEOUT => 25,
+        CURLOPT_HTTPHEADER => [
+            'Accept: application/json',
+            'Content-Type: application/json',
+            'X-Order-Token: ' . $token,
+            'User-Agent: upnexx-calllog-order-button',
+        ],
     ]);
+    $raw = curl_exec($curl);
+    $error = curl_error($curl);
+    $status = (int) curl_getinfo($curl, CURLINFO_HTTP_CODE);
+    curl_close($curl);
+
+    if ($raw === false) {
+        throw new RuntimeException('Could not reach the scrape server: ' . $error);
+    }
+
+    $payload = json_decode((string) $raw, true);
+    if (!is_array($payload)) {
+        calllog_trigger_log('Order service returned HTTP ' . $status . ' with invalid JSON');
+        calllog_trigger_response(502, ['ok' => false, 'error' => 'The scrape server returned an invalid response.']);
+    }
+
+    calllog_trigger_log('Order forwarded to scrape server status=' . $status);
+    calllog_trigger_response($status >= 400 ? $status : 200, $payload);
 }
 
 function calllog_trigger_timestamp(?string $value): int
@@ -214,10 +201,10 @@ function calllog_trigger_get_upload_timestamp(): int
     );
 }
 
-function calllog_trigger_should_dispatch(array $config, array $state, bool $orderPending = false): array
+function calllog_trigger_should_dispatch(array $config, array $state): array
 {
     $now = time();
-    $force = calllog_trigger_request_value('force') === '1' || $orderPending;
+    $force = calllog_trigger_request_value('force') === '1';
     $lastDispatchAt = calllog_trigger_timestamp((string) ($state['last_dispatch_at'] ?? ''));
     $lastUploadAt = calllog_trigger_get_upload_timestamp();
     $minDispatchGap = max(0, (int) ($config['min_seconds_between_dispatches'] ?? 900));
@@ -241,7 +228,7 @@ function calllog_trigger_should_dispatch(array $config, array $state, bool $orde
 
     return [
         'dispatch' => true,
-        'reason' => $orderPending ? 'ordered' : ($force ? 'forced' : 'upload_stale_or_missing'),
+        'reason' => $force ? 'forced' : 'upload_stale_or_missing',
         'last_upload_age_seconds' => $lastUploadAt > 0 ? $now - $lastUploadAt : null,
     ];
 }
@@ -321,8 +308,7 @@ try {
     }
 
     $state = calllog_trigger_read_json_file(CALLLOG_TRIGGER_STATE_PATH);
-    $orderPending = calllog_trigger_is_cli() && is_file(CALLLOG_TRIGGER_ORDER_PATH);
-    $decision = calllog_trigger_should_dispatch($config, $state, $orderPending);
+    $decision = calllog_trigger_should_dispatch($config, $state);
     if (!$decision['dispatch']) {
         $state['last_checked_at'] = gmdate('c');
         $state['last_skip_reason'] = $decision['reason'];
@@ -331,9 +317,6 @@ try {
     }
 
     $dispatch = calllog_trigger_dispatch_github($config);
-    if ($orderPending) {
-        calllog_trigger_clear_order();
-    }
     $state = array_merge($state, [
         'last_checked_at' => gmdate('c'),
         'last_dispatch_at' => gmdate('c'),
@@ -341,13 +324,10 @@ try {
         'last_error' => null,
     ], $dispatch);
     calllog_trigger_write_state($state);
-    calllog_trigger_log('Dispatched GitHub workflow reason=' . $decision['reason'] . ($orderPending ? ' (page order)' : ''));
+    calllog_trigger_log('Dispatched GitHub workflow reason=' . $decision['reason']);
 
     calllog_trigger_response(200, ['ok' => true, 'dispatched' => true] + $decision + $dispatch);
 } catch (Throwable $e) {
-    if (calllog_trigger_is_cli()) {
-        calllog_trigger_clear_order();
-    }
     $state = calllog_trigger_read_json_file(CALLLOG_TRIGGER_STATE_PATH);
     $state['last_checked_at'] = gmdate('c');
     $state['last_error'] = $e->getMessage();
