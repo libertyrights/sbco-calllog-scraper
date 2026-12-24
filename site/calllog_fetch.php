@@ -3,14 +3,19 @@ declare(strict_types=1);
 
 // Server-side relay for the call log scraper on md-net.
 // It only fetches pages from the San Bernardino Sheriff call log origin.
-// Requests must carry the shared relay token (stored outside the web path).
+// Auth: client IP allowlist + shared relay token (stored outside the web path)
+// + a small per-IP request rate limit.
 
 header('Content-Type: application/json; charset=utf-8');
 header('Cache-Control: no-store');
 
 const CALLLOG_FETCH_RUNTIME_DIR = __DIR__ . '/runtime/calllog-fetch';
 const CALLLOG_FETCH_TOKEN_PATH = CALLLOG_FETCH_RUNTIME_DIR . '/token.txt';
+const CALLLOG_FETCH_ALLOWED_IPS_PATH = CALLLOG_FETCH_RUNTIME_DIR . '/allowed-ips.txt';
 const CALLLOG_FETCH_ALLOWED_HOST = 'mediasummary.shr.sbcounty.gov';
+const CALLLOG_FETCH_MAX_BODY_BYTES = 1048576;
+const CALLLOG_FETCH_RATE_LIMIT = 240;
+const CALLLOG_FETCH_RATE_WINDOW_SECONDS = 60;
 
 function calllog_fetch_response(int $status, array $payload): void
 {
@@ -19,9 +24,80 @@ function calllog_fetch_response(int $status, array $payload): void
     exit;
 }
 
+function calllog_fetch_read_lines(string $path): array
+{
+    $lines = @file($path, FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES);
+    if (!is_array($lines)) {
+        return [];
+    }
+    $out = [];
+    foreach ($lines as $line) {
+        $line = trim($line);
+        if ($line !== '' && $line[0] !== '#') {
+            $out[] = $line;
+        }
+    }
+    return $out;
+}
+
+function calllog_fetch_check_rate_limit(string $ip, string $dir): bool
+{
+    $path = $dir . '/ratelimit-' . md5($ip) . '.json';
+    $handle = @fopen($path, 'c+');
+    if ($handle === false) {
+        return true;
+    }
+    if (!flock($handle, LOCK_EX)) {
+        fclose($handle);
+        return true;
+    }
+    $raw = stream_get_contents($handle);
+    $data = json_decode((string) $raw, true);
+    if (!is_array($data)) {
+        $data = [];
+    }
+    $now = time();
+    $windowStart = (int) ($data['window_start'] ?? 0);
+    $count = (int) ($data['count'] ?? 0);
+    if ($windowStart <= 0 || ($now - $windowStart) >= CALLLOG_FETCH_RATE_WINDOW_SECONDS) {
+        $windowStart = $now;
+        $count = 0;
+    }
+    if ($count >= CALLLOG_FETCH_RATE_LIMIT) {
+        flock($handle, LOCK_UN);
+        fclose($handle);
+        return false;
+    }
+    $count++;
+    ftruncate($handle, 0);
+    rewind($handle);
+    fwrite($handle, json_encode(['window_start' => $windowStart, 'count' => $count]));
+    fflush($handle);
+    flock($handle, LOCK_UN);
+    fclose($handle);
+    return true;
+}
+
 try {
     if (($_SERVER['REQUEST_METHOD'] ?? 'GET') !== 'POST') {
         calllog_fetch_response(405, ['ok' => false, 'error' => 'POST required']);
+    }
+
+    $ip = trim((string) ($_SERVER['REMOTE_ADDR'] ?? ''));
+    if ($ip === '') {
+        calllog_fetch_response(403, ['ok' => false, 'error' => 'Forbidden']);
+    }
+    $allowedIps = calllog_fetch_read_lines(CALLLOG_FETCH_ALLOWED_IPS_PATH);
+    if (count($allowedIps) === 0) {
+        calllog_fetch_response(500, ['ok' => false, 'error' => 'Relay allowlist is not configured']);
+    }
+    if (!in_array($ip, $allowedIps, true)) {
+        calllog_fetch_response(403, ['ok' => false, 'error' => 'Forbidden']);
+    }
+
+    $contentLength = (int) ($_SERVER['CONTENT_LENGTH'] ?? 0);
+    if ($contentLength > CALLLOG_FETCH_MAX_BODY_BYTES) {
+        calllog_fetch_response(413, ['ok' => false, 'error' => 'Request body too large']);
     }
 
     $expected = trim((string) @file_get_contents(CALLLOG_FETCH_TOKEN_PATH));
@@ -29,11 +105,25 @@ try {
     if ($expected === '') {
         calllog_fetch_response(500, ['ok' => false, 'error' => 'Relay token is not configured']);
     }
-    if ($provided === '' || !hash_equals($expected, $provided)) {
+    if ($provided === '') {
+        calllog_fetch_response(401, ['ok' => false, 'error' => 'Missing relay token']);
+    }
+    if (!hash_equals($expected, $provided)) {
         calllog_fetch_response(403, ['ok' => false, 'error' => 'Forbidden']);
     }
 
-    $raw = (string) file_get_contents('php://input');
+    if (!is_dir(CALLLOG_FETCH_RUNTIME_DIR)) {
+        @mkdir(CALLLOG_FETCH_RUNTIME_DIR, 0775, true);
+    }
+    if (!calllog_fetch_check_rate_limit($ip, CALLLOG_FETCH_RUNTIME_DIR)) {
+        header('Retry-After: ' . CALLLOG_FETCH_RATE_WINDOW_SECONDS);
+        calllog_fetch_response(429, ['ok' => false, 'error' => 'Rate limit exceeded']);
+    }
+
+    $raw = (string) file_get_contents('php://input', false, null, 0, CALLLOG_FETCH_MAX_BODY_BYTES + 1);
+    if (strlen($raw) > CALLLOG_FETCH_MAX_BODY_BYTES) {
+        calllog_fetch_response(413, ['ok' => false, 'error' => 'Request body too large']);
+    }
     $input = json_decode($raw, true);
     if (!is_array($input)) {
         $input = $_POST;
@@ -60,9 +150,6 @@ try {
         calllog_fetch_response(400, ['ok' => false, 'error' => 'URL not allowed']);
     }
 
-    if (!is_dir(CALLLOG_FETCH_RUNTIME_DIR)) {
-        @mkdir(CALLLOG_FETCH_RUNTIME_DIR, 0775, true);
-    }
     $cookiePath = CALLLOG_FETCH_RUNTIME_DIR . '/cookies-' . $session . '.txt';
 
     @set_time_limit(70);
@@ -105,6 +192,11 @@ try {
     if (mt_rand(1, 100) === 1) {
         foreach (glob(CALLLOG_FETCH_RUNTIME_DIR . '/cookies-*.txt') ?: [] as $file) {
             if (is_file($file) && (time() - (int) filemtime($file)) > 7200) {
+                @unlink($file);
+            }
+        }
+        foreach (glob(CALLLOG_FETCH_RUNTIME_DIR . '/ratelimit-*.json') ?: [] as $file) {
+            if (is_file($file) && (time() - (int) filemtime($file)) > 3600) {
                 @unlink($file);
             }
         }
